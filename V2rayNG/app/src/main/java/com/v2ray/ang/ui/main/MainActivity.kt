@@ -32,9 +32,12 @@ import androidx.core.content.FileProvider
 import androidx.lifecycle.lifecycleScope
 import com.v2ray.ang.AppConfig
 import com.v2ray.ang.core.LauncherManager
+import com.v2ray.ang.dto.ConnectionTestResult
 import com.v2ray.ang.handler.AngConfigManager
 import com.v2ray.ang.handler.MmkvManager
+import com.v2ray.ang.handler.SettingsManager
 import com.v2ray.ang.helper.MessageHelper
+import com.v2ray.ang.util.Utils
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -68,6 +71,7 @@ class MainActivity : AppCompatActivity() {
     private var isConnected = false
     private var isConnecting = false
     private var pendingReconnect = false
+    private var autoRollbackCount = 0
     private var refreshJob: Job? = null
     private var reconnectJob: Job? = null
     private var connectTimeoutJob: Job? = null
@@ -102,6 +106,10 @@ class MainActivity : AppCompatActivity() {
                     isConnected = true
                     isConnecting = false
                     updateUiState()
+                    if (key == AppConfig.MSG_STATE_START_SUCCESS) {
+                        tvStatus.text = "Проверка канала..."
+                        MessageHelper.sendMsg2Service(this@MainActivity, AppConfig.MSG_MEASURE_DELAY, "ruroa_check")
+                    }
                 }
                 AppConfig.MSG_STATE_NOT_RUNNING -> {
                     if (!isConnecting && !pendingReconnect) {
@@ -128,11 +136,28 @@ class MainActivity : AppCompatActivity() {
                     isConnected = false
                     isConnecting = false
                     updateUiState()
-                    Toast.makeText(
-                        this@MainActivity,
-                        "Не удалось запустить узел, попробуйте другой",
-                        Toast.LENGTH_SHORT
-                    ).show()
+                    val err = intent.getStringExtra("content").orEmpty()
+                    val msg = if (err.isNotBlank()) "Ошибка запуска: $err" else "Не удалось запустить узел"
+                    Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                }
+                AppConfig.MSG_MEASURE_DELAY_RESULT -> {
+                    if (!isConnected) return
+                    val reqId = intent.getStringExtra(MessageHelper.EXTRA_REQUEST_ID)
+                    if (reqId != "ruroa_check") return
+                    val res = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        intent.getSerializableExtra("content", ConnectionTestResult::class.java)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        intent.getSerializableExtra("content") as? ConnectionTestResult
+                    } ?: return
+
+                    val delayMs = res.delayMillis
+                    if (delayMs in 1..499) {
+                        autoRollbackCount = 0
+                        tvStatus.text = "Защищено • ${delayMs} мс"
+                    } else {
+                        handleBadActiveNode(delayMs)
+                    }
                 }
             }
         }
@@ -170,6 +195,25 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) {
         }
         super.onDestroy()
+    }
+
+    private fun handleBadActiveNode(delayMs: Long) {
+        val badNode = nodes.getOrNull(currentIndex)
+        if (badNode != null) {
+            nodes = nodes.filterNot { it.rawUri == badNode.rawUri }
+            if (currentIndex >= nodes.size) currentIndex = 0
+            renderServerList()
+        }
+        val reason = if (delayMs <= 0) "ключ не отвечает" else "пинг ${delayMs} мс (500+)"
+        if (nodes.isNotEmpty() && autoRollbackCount < 5) {
+            autoRollbackCount++
+            Toast.makeText(this, "Откат: $reason. Пробуем другой...", Toast.LENGTH_SHORT).show()
+            reconnectToSelectedNode()
+        } else {
+            autoRollbackCount = 0
+            stopVpnService()
+            Toast.makeText(this, "Остановлено: $reason. Обновите список узлов", Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun requestNotificationPermissionIfNeeded() {
@@ -267,7 +311,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, dp(16), 0, dp(8))
         }
         val listHeader = TextView(this).apply {
-            text = "Доступные серверы (Reality)"
+            text = "Доступные серверы (<500 мс)"
             setTextColor(Color.parseColor("#8B949E"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
         }
@@ -306,6 +350,7 @@ class MainActivity : AppCompatActivity() {
             stopVpnService()
             return
         }
+        autoRollbackCount = 0
         if (nodes.isEmpty()) {
             refreshServers(autoConnect = true)
             return
@@ -339,6 +384,7 @@ class MainActivity : AppCompatActivity() {
         }
         lifecycleScope.launch(Dispatchers.IO) {
             try {
+                SettingsManager.initAssets(this@MainActivity, assets)
                 MmkvManager.removeAllServer()
                 AngConfigManager.importBatchConfig(server = node.rawUri, subid = "", append = false)
                 val uuids = MmkvManager.decodeServerList("")
@@ -364,7 +410,7 @@ class MainActivity : AppCompatActivity() {
                     connectTimeoutJob?.cancel()
                     isConnecting = false
                     updateUiState()
-                    Toast.makeText(this@MainActivity, "Сбой запуска: ${e.message}", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this@MainActivity, "Сбой запуска: ${e.message}", Toast.LENGTH_LONG).show()
                 }
             }
         }
@@ -378,11 +424,55 @@ class MainActivity : AppCompatActivity() {
                 isConnecting = false
                 pendingReconnect = false
                 updateUiState()
-                Toast.makeText(
-                    this@MainActivity,
-                    "Превышено время запуска VPN, попробуйте другой узел",
-                    Toast.LENGTH_SHORT
-                ).show()
+                showTimeoutDiagnostics()
+            }
+        }
+    }
+
+    private fun showTimeoutDiagnostics() {
+        lifecycleScope.launch(Dispatchers.IO) {
+            val diag = buildString {
+                appendLine("vpnMode=${SettingsManager.isVpnMode()}, hevTun=${SettingsManager.isUsingHevTun()}")
+                val assetDir = File(Utils.userAssetPath(this@MainActivity))
+                val files = assetDir.list()?.joinToString(", ") ?: "none"
+                appendLine("assets($assetDir): $files")
+                try {
+                    val proc = ProcessBuilder("logcat", "-d", "-t", "120", "*:W")
+                        .redirectErrorStream(true)
+                        .start()
+                    val lines = proc.inputStream.bufferedReader().readLines()
+                        .filter {
+                            it.contains("ruroa", true) ||
+                                it.contains("StartCore", true) ||
+                                it.contains("LauncherManager", true) ||
+                                it.contains("AndroidRuntime", true) ||
+                                it.contains("HevSocks", true) ||
+                                it.contains("libv2ray", true) ||
+                                it.contains("TProxy", true)
+                        }
+                        .takeLast(18)
+                    if (lines.isNotEmpty()) {
+                        appendLine("--- LOG ---")
+                        lines.forEach { appendLine(it) }
+                    } else {
+                        appendLine("В logcat ошибок уровня W/E не найдено.")
+                    }
+                } catch (e: Exception) {
+                    appendLine("logcat err: ${e.message}")
+                }
+            }
+            withContext(Dispatchers.Main) {
+                if (isFinishing || isDestroyed) return@withContext
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("Сбой запуска VPN (таймаут 10с)")
+                    .setMessage(diag)
+                    .setPositiveButton("Скопировать лог") { _, _ ->
+                        val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("Ruroa Diag", diag))
+                        Toast.makeText(this@MainActivity, "Лог скопирован", Toast.LENGTH_SHORT).show()
+                    }
+                    .setNegativeButton("Закрыть", null)
+                    .show()
             }
         }
     }
@@ -416,6 +506,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun switchNextNode() {
         if (isConnecting) return
+        autoRollbackCount = 0
         if (nodes.isEmpty()) {
             refreshServers(autoConnect = isConnected)
             return
@@ -429,7 +520,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshServers(autoConnect: Boolean) {
         refreshJob?.cancel()
-        tvServer.text = "Поиск Reality-серверов..."
+        tvServer.text = "Поиск быстрых Reality-серверов..."
         btnRefreshList.isEnabled = false
         btnRefreshList.text = "Поиск..."
 
@@ -441,14 +532,14 @@ class MainActivity : AppCompatActivity() {
                 val batchRes = batch.map { line ->
                     async {
                         val ms = measureTcpPing(line)
-                        if (ms in 1..1500) ServerNode(line, parseNodeTitle(line), ms) else null
+                        if (ms in 1..499) ServerNode(line, parseNodeTitle(line), ms) else null
                     }
                 }.awaitAll().filterNotNull()
                 liveNodes.addAll(batchRes)
-                if (liveNodes.size >= 20) break
+                if (liveNodes.size >= 10) break
             }
 
-            val sorted = liveNodes.sortedBy { it.pingMs }
+            val sorted = liveNodes.sortedBy { it.pingMs }.take(10)
             withContext(Dispatchers.Main) {
                 btnRefreshList.isEnabled = true
                 btnRefreshList.text = "↻ Обновить"
@@ -465,7 +556,7 @@ class MainActivity : AppCompatActivity() {
                 } else if (nodes.isEmpty()) {
                     isConnecting = false
                     updateUiState()
-                    tvServer.text = "Нет доступных Reality-узлов"
+                    tvServer.text = "Нет узлов с пингом < 500 мс"
                 }
             }
         }
@@ -561,7 +652,7 @@ class MainActivity : AppCompatActivity() {
             val (host, port) = extractHostPort(vlessUri) ?: return -1
             val start = System.currentTimeMillis()
             Socket().use { s ->
-                s.connect(InetSocketAddress(host, port), 1200)
+                s.connect(InetSocketAddress(host, port), 500)
             }
             (System.currentTimeMillis() - start).toInt().coerceAtLeast(1)
         } catch (_: Exception) {
@@ -580,7 +671,16 @@ class MainActivity : AppCompatActivity() {
         } else {
             extractHostPort(vlessUri)?.first ?: "RUROA"
         }
-        return raw.replace(Regex("""\s*[•|-]?\s*\d+\s*m[sс]\b""", RegexOption.IGNORE_CASE), "").trim()
+        return raw
+            .replace(Regex("""Tg@Ruroa[_|\s•-]*""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""\s*[•|-]?\s*\d+\s*m[sс]\b""", RegexOption.IGNORE_CASE), "")
+            .trim()
+            .ifEmpty { "RUROA" }
+    }
+
+    private fun formatShareableUri(node: ServerNode): String {
+        val base = node.rawUri.substringBefore("#")
+        return "$base#Tg@Ruroa"
     }
 
     private fun showNodeInfoDialog(node: ServerNode) {
@@ -611,8 +711,9 @@ class MainActivity : AppCompatActivity() {
             .setMessage(details)
             .setPositiveButton("Скопировать ключ") { _, _ ->
                 val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
-                cm.setPrimaryClip(ClipData.newPlainText("Ruroa VLESS", uri))
-                Toast.makeText(this, "Ключ скопирован в буфер", Toast.LENGTH_SHORT).show()
+                val shareUri = formatShareableUri(node)
+                cm.setPrimaryClip(ClipData.newPlainText("Tg@Ruroa", shareUri))
+                Toast.makeText(this, "Ключ скопирован (подпись Tg@Ruroa)", Toast.LENGTH_SHORT).show()
             }
             .setNegativeButton("Закрыть", null)
             .show()
@@ -635,6 +736,7 @@ class MainActivity : AppCompatActivity() {
                 setPadding(dp(14), dp(10), dp(10), dp(10))
                 setOnClickListener {
                     if (isConnecting || currentIndex == idx) return@setOnClickListener
+                    autoRollbackCount = 0
                     currentIndex = idx
                     renderServerList()
                     if (isConnected) {
@@ -705,17 +807,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun ensureGeoAssets() {
         lifecycleScope.launch(Dispatchers.IO) {
-            listOf("geoip.dat", "geosite.dat").forEach { name ->
-                try {
-                    val outFile = File(filesDir, name)
-                    if (!outFile.exists()) {
-                        assets.open(name).use { input ->
-                            outFile.outputStream().use { output -> input.copyTo(output) }
-                        }
-                    }
-                } catch (_: Exception) {
-                }
-            }
+            SettingsManager.initAssets(this@MainActivity, assets)
         }
     }
 
